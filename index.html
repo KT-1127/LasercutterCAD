@@ -1053,6 +1053,144 @@
         };
 
         // ==========================================
+        // ★ 表裏（作業面）ユーティリティ
+        //   図形(shapes)・刻印(engravings)の座標は「作業面」を正面から見た座標で保存する。
+        //   作業面 = 表(+Z) か 裏(-Z)。裏のときは flipped2D（結合部材は mergedFlipX）が true。
+        //   木取り図・SVG出力はこの作業面を上にした状態を表示する。
+        //   板ローカル座標との対応: lx = W*(x - w/2), ly = h/2 - y （W = 表:+1 / 裏:-1, y は下向き）
+        //   この対応はカメラの向きに一切依存しない（視点によって左右が入れ替わらない）。
+        // ==========================================
+        function _isFlipped(p) { return p.shapeType === 'merged-part' ? !!p.mergedFlipX : !!p.flipped2D; }
+        function _setFlipped(p, v) { if (p.shapeType === 'merged-part') p.mergedFlipX = !!v; else p.flipped2D = !!v; }
+        function _faceSign(p) { return _isFlipped(p) ? -1 : 1; }
+        // カメラが板の裏(-Z)側を見ているか
+        function _cameraSeesBack(p) {
+            if (!p || !p.mesh || !camera) return false;
+            p.mesh.updateMatrixWorld(true);
+            const n = new THREE.Vector3(0, 0, 1).applyQuaternion(p.mesh.quaternion);
+            return n.dot(new THREE.Vector3().subVectors(camera.position, p.mesh.position)) < 0;
+        }
+        function _hasEngraveDeco(p) { return (p.engravings || []).length > 0 || (p.shapes || []).some(s => s && s.mode !== 'cut'); }
+        function _hasAnyDeco(p) { return (p.engravings || []).length > 0 || (p.shapes || []).length > 0; }
+        // パス d の "x,y" 座標を変換する
+        function _mapPathD(d, fn) {
+            return String(d || '').replace(/(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)/g, (m, x, y) => {
+                const q = fn(parseFloat(x), parseFloat(y));
+                return `${q.x.toFixed(3)},${q.y.toFixed(3)}`;
+            });
+        }
+        // 図形を左右反転した位置に移す（裏返しても実物の穴位置が変わらないようにするため）
+        function _mirrorShapeX(s, w) {
+            if (!s) return s;
+            if (s.type === 'merged') return { ...s, d: _mapPathD(s.d, (x, y) => ({ x: w - x, y })) };
+            return { ...s, x: w - s.x };
+        }
+        // 図形・刻印を追加する直前に呼ぶ。作業面（木取り図に出す面）を決める。
+        //   kind: 'cut'（切り抜き＝貫通するのでどちらの面から見ても同じ）/ 'engrave'（刻印＝作業面だけに入る）
+        //   戻り値: 'ok' | 'other-face'（すでに反対側の面に刻印があるため、刻印はそちらの面に追加される）
+        function _prepareDecorationFace(p, kind) {
+            if (!p || !p.mesh || !camera) return 'ok';
+            const seesBack = _cameraSeesBack(p);
+            if (seesBack === _isFlipped(p)) return 'ok';             // 見ている面がすでに作業面
+            if (!_hasAnyDeco(p)) { _setFlipped(p, seesBack); return 'ok'; }
+            if (kind !== 'engrave') return 'ok';
+            if (_hasEngraveDeco(p)) return 'other-face';
+            // まだ切り抜きしか無い → 見ている面を作業面に切り替える（切り抜きの実物の位置は保つ）
+            p.shapes = (p.shapes || []).map(s => _mirrorShapeX(s, p.w));
+            _setFlipped(p, seesBack);
+            return 'ok';
+        }
+        function _otherFaceNotice() {
+            showModal('この板は反対側の面にすでに刻印があるため、刻印はその面（木取り図に出る面）に追加しました。\n板を回して反対側から確認してください。\n（レーザーで刻印できるのは片面だけです）');
+        }
+        // 今のカメラから見て文字がまっすぐ立つ回転角（作業面座標・時計回り[度]・90°単位）
+        function _uprightRotationDeg(p) {
+            if (!p || !p.mesh || !camera) return 0;
+            p.mesh.updateMatrixWorld(true);
+            const q = p.mesh.quaternion, W = _faceSign(p);
+            const n = new THREE.Vector3(0, 0, W).applyQuaternion(q);
+            const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+            up.sub(n.clone().multiplyScalar(up.dot(n)));
+            if (up.lengthSq() < 1e-4) return 0;
+            const v = up.normalize().applyQuaternion(q.clone().invert());
+            let deg = Math.round(Math.atan2(W * v.x, v.y) * 180 / Math.PI / 90) * 90;
+            return ((deg % 360) + 360) % 360;
+        }
+        function _normDeg(a) { return ((Math.round(a * 100) / 100) % 360 + 360) % 360; }
+        // 手書きパスの外接矩形
+        function _drawBBox(d) {
+            const ns = (String(d || '').match(/-?\d*\.?\d+/g) || []).map(Number);
+            if (ns.length < 2) return null;
+            let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+            for (let i = 0; i + 1 < ns.length; i += 2) {
+                x0 = Math.min(x0, ns[i]); x1 = Math.max(x1, ns[i]);
+                y0 = Math.min(y0, ns[i + 1]); y1 = Math.max(y1, ns[i + 1]);
+            }
+            return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
+        }
+        // 刻印の見た目の中心（作業面座標, y下向き）
+        function _engCenterFace(eng, part) {
+            const ax = eng.x, ay = part.h - eng.y;
+            if (eng.type !== 'draw') return { x: ax, y: ay };
+            const bb = _drawBBox(eng.d);
+            if (!bb) return { x: ax, y: ay };
+            const sc = eng.scale || 1, t = (eng.rotation || 0) * Math.PI / 180;
+            const lx = (eng.flipped ? -1 : 1) * bb.cx * sc, ly = bb.cy * sc;
+            return { x: ax + lx * Math.cos(t) - ly * Math.sin(t), y: ay + lx * Math.sin(t) + ly * Math.cos(t) };
+        }
+        // 刻印のおおよその半径（3Dでつかむときの当たり判定用）
+        function _engRadius(eng) {
+            if (eng.type === 'draw') {
+                const bb = _drawBBox(eng.d);
+                return bb ? Math.max(3, Math.hypot(bb.w, bb.h) * (eng.scale || 1) / 2) : 10;
+            }
+            let em = 0;
+            for (const ch of String(eng.text || '')) em += ch.charCodeAt(0) < 128 ? 0.6 : 1;
+            const sz = eng.size || 8;
+            return Math.max(3, Math.hypot(Math.max(em, 1) * sz, sz) / 2);
+        }
+        // 刻印の見た目の中心が (cx, cyDown) に来るように置く
+        function _placeEngravingAt(eng, part, cx, cyDown) {
+            const c = _engCenterFace(eng, part);
+            eng.x += cx - c.x;
+            eng.y -= cyDown - c.y;
+        }
+        // 旧バージョンの3D表示で使っていた刻印の自動回転角（ラジアン）。旧データの変換にだけ使う
+        function _legacyFaceAngle(part) {
+            if (!part.mesh) return 0;
+            part.mesh.updateMatrixWorld(true);
+            const engSide = _faceSign(part);
+            const q = part.mesh.quaternion;
+            const faceNW = new THREE.Vector3(0, 0, engSide).applyQuaternion(q);
+            const wUp = new THREE.Vector3(0, 1, 0);
+            const pUp = wUp.clone().sub(faceNW.clone().multiplyScalar(wUp.dot(faceNW)));
+            if (pUp.lengthSq() <= 0.01) return 0;
+            const v = pUp.normalize().applyQuaternion(q.clone().invert());
+            return Math.atan2(-engSide * v.x, v.y);
+        }
+        // 旧データの刻印を、旧3D表示の見た目（位置・向き）のまま新方式（3D=木取り図）に変換
+        function _migrateLegacyEngravings(part) {
+            if (!(part.engravings || []).some(e => e && e.fv !== 2)) return;
+            const faDeg = _legacyFaceAngle(part) * 180 / Math.PI;
+            part.engravings = part.engravings.map(e => {
+                if (!e || e.fv === 2) return e;
+                const ne = { ...e };
+                ne.rotation = _normDeg((ne.rotation || 0) + faDeg);
+                if (ne.applyMirror) {
+                    // 旧3Dでは左右反転した位置に見えていた → その位置に（文字は読める向きで）置く
+                    const c = _engCenterFace(ne, part);
+                    _placeEngravingAt(ne, part, part.w - c.x, c.y);
+                }
+                delete ne.applyMirror;
+                ne.fv = 2;
+                return ne;
+            });
+        }
+        // 面接合スロットのキー（同じミリ秒に複数作っても重ならないように連番を付ける）
+        let _faceKeySeq = 0;
+        function _newFaceKey() { return 'face_' + Date.now() + '_' + (++_faceKeySeq); }
+
+        // ==========================================
         // ★ Undo / Redo 履歴管理
         // ==========================================
         let undoStack = [];
@@ -1086,7 +1224,13 @@
 
         function _buildPartFromData(pData) {
             pData.d = pData.d || 2;
-            const joints = pData.joints || [];
+            // 同じキーの面接合スロットが重なって片方が消えていた旧データを修復
+            const _seenHoleKeys = new Set();
+            const joints = (pData.joints || []).map(j => {
+                if (j && j.type === 'hole' && _seenHoleKeys.has(j.edge)) return { ...j, edge: _newFaceKey() };
+                if (j && j.type === 'hole') _seenHoleKeys.add(j.edge);
+                return j;
+            });
             const part = {
                 id: pData.id, name: pData.name, w: pData.w, h: pData.h, d: pData.d,
                 shapeType: pData.shapeType || 'rect', cornerRadius: pData.cornerRadius || 10,
@@ -1096,12 +1240,14 @@
                 color2D: pData.color2D || '#dbeafe', flipped2D: (pData.shapeType === 'merged-part') ? false : (pData.flipped2D || false),
                 frontSign: pData.frontSign || 1, joints,
                 engravings: pData.engravings || [], shapes: (pData.shapes || []).map(s => {
-                    // applyMirror と flipped2D の不一致を自動補正（旧データ・複製バグ対策）
-                    const _flip = (pData.shapeType === 'merged-part') ? !!pData.mergedFlipX : !!pData.flipped2D;
-                    const _am = !!s.applyMirror;
-                    if (_am !== _flip) { s = { ...s, x: (pData.w || 0) - s.x, applyMirror: false }; }
-                    else { s = { ...s, applyMirror: false }; }
-                    return s;
+                    if (!s) return s;
+                    // 旧データ: applyMirror=true の図形は3Dで左右反転して表示されていた → 3Dで見えていた位置に揃える
+                    // （以前はここで裏面の板の図形を読み込むたびに左右反転してしまっていた）
+                    let ns = { ...s };
+                    if (ns.fv !== 2 && ns.applyMirror === true) ns = _mirrorShapeX(ns, pData.w || 0);
+                    delete ns.applyMirror;
+                    ns.fv = 2;
+                    return ns;
                 }),
                 mergedD: pData.mergedD || null, mergedDBase: pData.mergedDBase || null, mergedD3D: pData.mergedD3D || null,
                 w3D: pData.w3D || null, h3D: pData.h3D || null,
@@ -1123,6 +1269,7 @@
             scene.add(part.mesh);
             // rotation.set()後にquaternion・matrixWorldを強制更新してからテクスチャを生成
             part.mesh.updateMatrixWorld(true);
+            _migrateLegacyEngravings(part);
             if ((part.engravings || []).length > 0) update3DEngravings(part);
             if ((part.shapes || []).length > 0) update3DShapes(part);
             return part;
@@ -2645,31 +2792,16 @@
             const shapes = part.shapes || [];
             if (shapes.length === 0) return;
 
-            const _flip3D = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-            const engSide = _flip3D ? -1 : 1;
-
+            // 図形は作業面の座標で保存されている。カメラの向きでは反転させない（木取り図と常に一致させる）
+            const W = _faceSign(part);
             const res = 4; // px/mm
             const cw = Math.max(1, Math.round(part.w * res));
             const ch = Math.max(1, Math.round(part.h * res));
-            const off = document.createElement('canvas');
-            off.width = cw; off.height = ch;
-            const ctx = off.getContext('2d');
-            ctx.clearRect(0, 0, cw, ch);
 
-            shapes.forEach(s => {
-                // 旧データ互換: applyMirrorが未保存の場合はカメラから算出して保存
-                if (s.applyMirror === undefined) {
-                    if (_flip3D) {
-                        s.applyMirror = false;
-                    } else if (part.mesh && camera) {
-                        part.mesh.updateMatrixWorld(true);
-                        const _planeX = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                        const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                        s.applyMirror = _planeX.dot(_camR) < 0;
-                    } else { s.applyMirror = false; }
-                }
+            const drawShapesTo = (ctx, list, mirror) => list.forEach(s => {
                 ctx.save();
-                if (s.applyMirror) { ctx.translate(cw, 0); ctx.scale(-1, 1); }
+                // 反対側の面に描くときは左右反転（＝実物の同じ位置に見える）
+                if (mirror) { ctx.translate(cw, 0); ctx.scale(-1, 1); }
                 const isCut = s.mode === 'cut';
                 ctx.strokeStyle = isCut ? '#ff3300' : '#0055ff';
                 ctx.fillStyle   = isCut ? 'rgba(255,80,0,0.18)' : 'rgba(0,85,255,0.13)';
@@ -2718,21 +2850,34 @@
                 ctx.restore();
             });
 
-            const texture = new THREE.CanvasTexture(off);
-            texture.needsUpdate = true;
-            const plane = new THREE.Mesh(
-                new THREE.PlaneGeometry(part.w, part.h),
-                new THREE.MeshBasicMaterial({ map: texture, transparent: true, alphaTest: 0.005, side: THREE.FrontSide, depthTest: true })
-            );
-            plane.userData.isShapePlane = true;
-            if (engSide === 1) {
-                plane.position.set(0, 0, part.d / 2 + 0.1);
-                plane.rotation.y = 0;
-            } else {
-                plane.position.set(0, 0, -(part.d / 2 + 0.1));
-                plane.rotation.y = Math.PI;
-            }
-            part.mesh.add(plane);
+            const addPlane = (list, faceSign, mirror, faceKind) => {
+                const off = document.createElement('canvas');
+                off.width = cw; off.height = ch;
+                const ctx = off.getContext('2d');
+                ctx.clearRect(0, 0, cw, ch);
+                drawShapesTo(ctx, list, mirror);
+                const texture = new THREE.CanvasTexture(off);
+                texture.needsUpdate = true;
+                const plane = new THREE.Mesh(
+                    new THREE.PlaneGeometry(part.w, part.h),
+                    new THREE.MeshBasicMaterial({ map: texture, transparent: true, alphaTest: 0.005, side: THREE.FrontSide, depthTest: true })
+                );
+                plane.userData.isShapePlane = true;
+                plane.userData.shapeFace = faceKind; // 'work'（作業面）| 'opposite'（反対面）
+                if (faceSign === 1) {
+                    plane.position.set(0, 0, part.d / 2 + 0.1);
+                    plane.rotation.y = 0;
+                } else {
+                    plane.position.set(0, 0, -(part.d / 2 + 0.1));
+                    plane.rotation.y = Math.PI;
+                }
+                part.mesh.add(plane);
+            };
+            // 作業面：すべての図形
+            addPlane(shapes, W, false, 'work');
+            // 反対面：切り抜き（貫通穴）だけを表示 → どちら側から見ても実物どおりの位置に見える
+            const cutShapes = shapes.filter(s => s.mode === 'cut');
+            if (cutShapes.length > 0 && part.shapeType !== 'kerf') addPlane(cutShapes, -W, true, 'opposite');
         }
 
         function makeMesh(w, h, d, joints, shapeType, cornerRadius, archH, kerfBendAngle, mergedD, mergedD3D, w3D, h3D) {
@@ -2816,11 +2961,14 @@ function duplicateSelectedPart() {
         angle2: target.angle2, 
         in2D: false, 
         color2D: target.color2D, 
-        flipped2D: false, // 複製は常に表向きで出す（表裏の引き継ぎによる反転を防ぐ）
+        // 図形・刻印の座標は作業面（表/裏）基準なので、表裏の設定もそのまま引き継ぐ
+        // （表裏だけリセットすると、複製の穴や文字が元と左右逆の位置になってしまう）
+        flipped2D: !!target.flipped2D,
         joints: clonedJoints, // フラットな状態
-        engravings: JSON.parse(JSON.stringify(target.engravings || [])), 
-        shapes: JSON.parse(JSON.stringify(target.shapes || [])), 
+        engravings: JSON.parse(JSON.stringify(target.engravings || [])),
+        shapes: JSON.parse(JSON.stringify(target.shapes || [])),
         mergedD: target.mergedD || null,
+        mergedDBase: target.mergedDBase || target.mergedD || null,
         mergedD3D: target.mergedD3D || null,
         w3D: target.w3D || null,
         h3D: target.h3D || null,
@@ -2832,9 +2980,14 @@ function duplicateSelectedPart() {
         mergedInitRy: mesh.quaternion.y,
         mergedInitRz: mesh.quaternion.z,
         mergedInitRw: mesh.quaternion.w,
-        mergedFlipX: false,
+        mergedFlipX: !!target.mergedFlipX,
         mergedFlipY: false
     });
+
+    // 複製した図形・刻印を3Dにもすぐ表示する
+    const _dup = partsData[partsData.length - 1];
+    update3DShapes(_dup);
+    update3DEngravings(_dup);
 
     selectPart(newId);
     checkOverlaps();
@@ -3264,23 +3417,22 @@ function checkOverlaps() {
                         const part = partsData.find(p => p.id === dragShp3D.partId);
                         if (part) {
                             const lp = part.mesh.worldToLocal(hitPt.clone());
-                            // メッシュローカルX軸がカメラ右方向と逆ならlp.xも逆転するので補正
-                            const _meshXW = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                            const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                            let _xFlipped = _meshXW.dot(_camR) < 0;
-                            const newX = Math.max(0, Math.min(part.w, _xFlipped ? (part.w / 2 - lp.x) : (lp.x + part.w / 2)));
-                            const newY = Math.max(0, Math.min(part.h, part.h / 2 - lp.y));
+                            // 板ローカル → 作業面座標（カメラの向きに依存しない）
+                            const W = _faceSign(part);
+                            const dxL = (part.w / 2 + W * lp.x) - dragShp3D.hitX0;
+                            const dyL = (part.h / 2 - lp.y) - dragShp3D.hitY0;
                             if (dragShp3D.isPeg) {
                                 // パンチング：全穴を一括移動
-                                const dxL = newX - dragShp3D.startX;
-                                const dyL = newY - dragShp3D.startY;
                                 (part.shapes || []).filter(s => s._pegboard).forEach(s => {
                                     const init = dragShp3D.pegStarts.find(p2 => p2.id === s.id);
                                     if (init) { s.x = init.x + dxL; s.y = init.y + dyL; }
                                 });
                             } else {
                                 const sh = (part.shapes || []).find(s => s.id === dragShp3D.shapeId);
-                                if (sh) { sh.x = newX; sh.y = newY; }
+                                if (sh) {
+                                    sh.x = Math.max(0, Math.min(part.w, dragShp3D.startX + dxL));
+                                    sh.y = Math.max(0, Math.min(part.h, dragShp3D.startY + dyL));
+                                }
                             }
                             update3DShapes(part); render2D();
                         }
@@ -3299,12 +3451,12 @@ function checkOverlaps() {
                             const lp = part.mesh.worldToLocal(hitPt.clone());
                             const eng = (part.engravings || []).find(en => en.id === dragEng3D.engId);
                             if (eng) {
-                                // メッシュローカルX軸がカメラ右方向と逆ならlp.xも逆転するので補正
-                                const _meshXW = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                                const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                                let _xFlipped = _meshXW.dot(_camR) < 0;
-                                eng.x = Math.max(0, Math.min(part.w, _xFlipped ? (part.w / 2 - lp.x) : (lp.x + part.w / 2)));
-                                eng.y = Math.max(0, Math.min(part.h, lp.y + part.h / 2));
+                                // 板ローカル → 作業面座標（カメラの向きに依存しない）。eng.y は上向き
+                                const W = _faceSign(part);
+                                const dx = (part.w / 2 + W * lp.x) - dragEng3D.hitX0;
+                                const dyDown = (part.h / 2 - lp.y) - dragEng3D.hitY0;
+                                eng.x = Math.max(0, Math.min(part.w, dragEng3D.startX + dx));
+                                eng.y = Math.max(0, Math.min(part.h, dragEng3D.startY - dyDown));
                                 update3DEngravings(part); render2D();
                             }
                         }
@@ -3334,22 +3486,24 @@ function checkOverlaps() {
                             const sp = shapePlanes.find(sp2 => sp2.plane === hits[0].object);
                             if (sp) {
                                 const localPt = sp.part.mesh.worldToLocal(hits[0].point.clone());
-                                const _flip3Dsp = sp.part.shapeType === 'merged-part' ? !!sp.part.mergedFlipX : !!sp.part.flipped2D;
-                                const engSide = _flip3Dsp ? -1 : 1;
-                                const _meshXW = new THREE.Vector3(1, 0, 0).applyQuaternion(sp.part.mesh.quaternion);
-                                const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                                let _xFlipped = _meshXW.dot(_camR) < 0;
-                                const hitX = _xFlipped ? (sp.part.w / 2 - localPt.x) : (localPt.x + sp.part.w / 2);
+                                // 板ローカル → 作業面座標（カメラの向きに依存しない）
+                                const W = _faceSign(sp.part);
+                                const onOpposite = sp.plane.userData.shapeFace === 'opposite';
+                                const hitX = sp.part.w / 2 + W * localPt.x;
                                 const hitY = sp.part.h / 2 - localPt.y;
-                                // 最近傍の図形を探す
+                                // 最近傍の図形を探す（反対面には切り抜きだけが見えている）
                                 let bestShp = null, bestD = Infinity;
-                                (sp.part.shapes || []).forEach(s => { const d = Math.hypot(s.x - hitX, s.y - hitY); if (d < bestD) { bestD = d; bestShp = s; } });
+                                (sp.part.shapes || []).forEach(s => {
+                                    if (s.type === 'merged') return;
+                                    if (onOpposite && s.mode !== 'cut') return;
+                                    const d = Math.hypot(s.x - hitX, s.y - hitY); if (d < bestD) { bestD = d; bestShp = s; }
+                                });
                                 if (bestShp && bestD < Math.max(6, (bestShp.r || Math.max(bestShp.w||10, bestShp.h||10)) * 0.6)) {
                                     pushState();
-                                    const plNorm = new THREE.Vector3(0, 0, engSide).applyQuaternion(sp.part.mesh.quaternion);
+                                    const plNorm = new THREE.Vector3(0, 0, onOpposite ? -W : W).applyQuaternion(sp.part.mesh.quaternion);
                                     const isPeg = !!bestShp._pegboard;
                                     const pegStarts = isPeg ? (sp.part.shapes || []).filter(s => s._pegboard).map(s => ({ id: s.id, x: s.x, y: s.y })) : null;
-                                    dragShp3D = { partId: sp.part.id, shapeId: bestShp.id, isPeg, pegStarts, startX: bestShp.x, startY: bestShp.y, dragPlane: new THREE.Plane().setFromNormalAndCoplanarPoint(plNorm, hits[0].point) };
+                                    dragShp3D = { partId: sp.part.id, shapeId: bestShp.id, isPeg, pegStarts, startX: bestShp.x, startY: bestShp.y, hitX0: hitX, hitY0: hitY, dragPlane: new THREE.Plane().setFromNormalAndCoplanarPoint(plNorm, hits[0].point) };
                                     controls.enabled = false;
                                 }
                             }
@@ -3369,19 +3523,22 @@ function checkOverlaps() {
                             const ep = engPlanes.find(ep2 => ep2.plane === hits[0].object);
                             if (ep) {
                                 const localPt = ep.part.mesh.worldToLocal(hits[0].point.clone());
-                                const _flip3Dep = ep.part.shapeType === 'merged-part' ? !!ep.part.mergedFlipX : !!ep.part.flipped2D;
-                                const engSide = _flip3Dep ? -1 : 1;
-                                const _meshXW = new THREE.Vector3(1, 0, 0).applyQuaternion(ep.part.mesh.quaternion);
-                                const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                                let _xFlipped = _meshXW.dot(_camR) < 0;
-                                const hitX = _xFlipped ? (ep.part.w / 2 - localPt.x) : (localPt.x + ep.part.w / 2);
-                                const hitY = localPt.y + ep.part.h / 2;
+                                // 板ローカル → 作業面座標（カメラの向きに依存しない, y下向き）
+                                const W = _faceSign(ep.part);
+                                const hitX = ep.part.w / 2 + W * localPt.x;
+                                const hitY = ep.part.h / 2 - localPt.y;
+                                // 刻印の近くをクリックしたときだけつかむ（それ以外は板の移動）
                                 let bestEng = null, bestD = Infinity;
-                                (ep.part.engravings || []).forEach(eng => { const d = Math.hypot(eng.x - hitX, eng.y - hitY); if (d < bestD) { bestD = d; bestEng = eng; } });
+                                (ep.part.engravings || []).forEach(eng => {
+                                    const c = _engCenterFace(eng, ep.part);
+                                    const d = Math.hypot(c.x - hitX, c.y - hitY);
+                                    if (d <= _engRadius(eng) + 3 && d < bestD) { bestD = d; bestEng = eng; }
+                                });
                                 if (bestEng) {
+                                    pushState();
                                     selectedEng3DId = bestEng.id;
-                                    const plNorm = new THREE.Vector3(0, 0, _flip3Dep ? -1 : 1).applyQuaternion(ep.part.mesh.quaternion);
-                                    dragEng3D = { partId: ep.part.id, engId: bestEng.id, dragPlane: new THREE.Plane().setFromNormalAndCoplanarPoint(plNorm, hits[0].point) };
+                                    const plNorm = new THREE.Vector3(0, 0, W).applyQuaternion(ep.part.mesh.quaternion);
+                                    dragEng3D = { partId: ep.part.id, engId: bestEng.id, startX: bestEng.x, startY: bestEng.y, hitX0: hitX, hitY0: hitY, dragPlane: new THREE.Plane().setFromNormalAndCoplanarPoint(plNorm, hits[0].point) };
                                     controls.enabled = false;
                                     updateEngList();
                                 }
@@ -3486,13 +3643,16 @@ function checkOverlaps() {
                     return;
                 }
                 if (dragEng3D) {
+                    // 移動前の状態は pointerdown で pushState 済み
                     const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-                    if (moved > 3) pushState();
-                    const savedPartId = dragEng3D.partId;
+                    const _de = dragEng3D;
                     dragEng3D = null;
                     controls.enabled = !jointMode;
                     if (moved <= 5) {
-                        const part = partsData.find(p => p.id === savedPartId);
+                        // クリック（ドラッグなし）→ 微小ズレを元に戻してから木材を選択
+                        const part = partsData.find(p => p.id === _de.partId);
+                        const eng = part ? (part.engravings || []).find(en => en.id === _de.engId) : null;
+                        if (eng && _de.startX != null) { eng.x = _de.startX; eng.y = _de.startY; update3DEngravings(part); render2D(); }
                         if (part) selectPart(part.id);
                     }
                     return;
@@ -4279,7 +4439,7 @@ function runAutoJoint(selectedIds) {
                     const arcCenter    = Math.atan2(seamDiscLocal.y, seamDiscLocal.x);
                     const initialAngle = is360kerf ? arcCenter : arcCenter - kTheta / 2;
                     const arcSpan      = is360kerf ? 2 * Math.PI : kTheta;
-                    setJoint(B, 'face_' + Date.now(), { type: 'hole', holePattern: 'circular', circularCenterX: cx, circularCenterY: cy, circularRadius: Math.max(1, R_inner), count, depth: A.d, phase: 0, mateId: A.id, initialAngle, arcSpan });
+                    setJoint(B, _newFaceKey(), { type: 'hole', holePattern: 'circular', circularCenterX: cx, circularCenterY: cy, circularRadius: Math.max(1, R_inner), count, depth: A.d, phase: 0, mateId: A.id, initialAngle, arcSpan });
 
                     joinedParts.add(A.id);
                     joinedParts.add(B.id);
@@ -4425,7 +4585,7 @@ function runAutoJoint(selectedIds) {
                     // 左辺は辺の向きが右辺と逆（上→下）なので位相を反転して左右対称にする
                     const _archPhase = (edgeName === 'left') ? 1 : 0;
                     addEdgeSegment(A, edgeName, { count, depth: bestFace.part.d, phase: _archPhase, mateId: bestFace.part.id, offsetStart: _eSA, offsetEnd: _eEA });
-                    setJoint(bestFace.part, 'face_' + Date.now() + '_' + Math.floor(Math.random() * 1000), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1 - _archPhase, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
+                    setJoint(bestFace.part, _newFaceKey(), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1 - _archPhase, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
                     joinedParts.add(A.id); joinedParts.add(bestFace.part.id);
                     continue;
                 }
@@ -4466,7 +4626,7 @@ function runAutoJoint(selectedIds) {
                     // axis='x'（水平接触＝アーチ平坦面）の場合は辺指継ぎでなく面穴で受ける
                     // axis='y'（縦辺接触）は曲線部に穴が入る恐れがあるため従来の辺指継ぎを維持
                     if (bestFace.axis === 'x') {
-                        setJoint(archPart, 'face_' + Date.now() + '_' + Math.floor(Math.random() * 1000), {
+                        setJoint(archPart, _newFaceKey(), {
                             type: 'hole', axis: bestFace.axis, count, depth: A.d,
                             phase: phaseArch, mateId: A.id,
                             offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd,
@@ -4493,7 +4653,7 @@ function runAutoJoint(selectedIds) {
                     } else {
                         setJoint(A, edgeName, { type: 'edge', count, depth: bestFace.part.d, phase: 0, mateId: bestFace.part.id, offsetStart: edgeSA, offsetEnd: edgeEA });
                     }
-                    setJoint(bestFace.part, 'face_' + Date.now(), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
+                    setJoint(bestFace.part, _newFaceKey(), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
                 }
                 joinedParts.add(A.id); joinedParts.add(bestFace.part.id);
             }
@@ -4525,7 +4685,7 @@ function runAutoJoint(selectedIds) {
             const rfEdgeMid = (bestReverseFace.sB + bestReverseFace.eB) / 2;
             const rfEdgeSB = rfEdgeMid - rfFaceLen / 2;
             const rfEdgeEB = rfEdgeMid + rfFaceLen / 2;
-            setJoint(A, 'face_' + Date.now(), { type: 'hole', axis: bestReverseFace.axis, count: count, depth: B.d, phase: 1, mateId: B.id, offsetStart: bestReverseFace.offsetStart, offsetEnd: bestReverseFace.offsetEnd, facePos: bestReverseFace.facePos });
+            setJoint(A, _newFaceKey(), { type: 'hole', axis: bestReverseFace.axis, count: count, depth: B.d, phase: 1, mateId: B.id, offsetStart: bestReverseFace.offsetStart, offsetEnd: bestReverseFace.offsetEnd, facePos: bestReverseFace.facePos });
             setJoint(B, bestReverseFace.edgeB, { type: 'edge', count: count, depth: A.d, phase: 0, mateId: A.id, offsetStart: rfEdgeSB, offsetEnd: rfEdgeEB });
             joinedParts.add(A.id); joinedParts.add(B.id);
         }
@@ -4623,6 +4783,36 @@ function runAutoJoint(selectedIds) {
             return [pts.map(pt => [pt.x - p.w / 2, pt.y - p.h / 2])];
         }
 
+        // 図形を別の座標系へ写す（map: (x, y下向き) → {x, y}）。
+        // 形が変わらない（円・左右対称な図形の反転など）ならそのまま中心だけ移し、
+        // 回転・反転で形が変わる場合は結合図形（パス）に変換する
+        function _transferShape(s, map) {
+            if (!s) return null;
+            if (s.type === 'merged') { const ns = { ...s, d: _mapPathD(s.d, map), fv: 2 }; delete ns.applyMirror; return ns; }
+            const c = map(s.x, s.y);
+            const moved = { ...s, x: c.x, y: c.y, fv: 2 };
+            delete moved.applyMirror;
+            const pts = getShapeAbsolutePts(s);
+            if (!pts) return moved;
+            const mapped = pts.map(([x, y]) => { const q = map(x, y); return [q.x, q.y]; });
+            const cand = getShapeAbsolutePts(moved);
+            const same = cand && cand.length === mapped.length &&
+                cand.every(([x, y]) => mapped.some(([u, v]) => Math.abs(u - x) < 0.01 && Math.abs(v - y) < 0.01));
+            if (same) return moved;
+            return { id: s.id, type: 'merged', mode: s.mode, x: 0, y: 0, fv: 2,
+                     d: 'M ' + mapped.map(([x, y]) => `${x.toFixed(3)},${y.toFixed(3)}`).join(' L ') + ' Z' };
+        }
+        // 刻印を別の座標系へ写す（向きが変わった分だけ回転を足す）。eng.y は上向き
+        function _transferEngraving(e, srcPart, map, dstH) {
+            const ne = JSON.parse(JSON.stringify(e));
+            delete ne.applyMirror; ne.fv = 2;
+            const ay = srcPart.h - e.y;
+            const a = map(e.x, ay), b = map(e.x + 1, ay);
+            ne.x = a.x; ne.y = dstH - a.y;
+            ne.rotation = _normDeg((e.rotation || 0) + Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI);
+            return ne;
+        }
+
         function runMergeParts(ids) {
             if (typeof polygonClipping === 'undefined') {
                 showModal('ライブラリ読み込み中です。'); return;
@@ -4650,6 +4840,19 @@ function runAutoJoint(selectedIds) {
                     showModal('部材どうしの面（厚み方向）がずれています。'); return;
                 }
             }
+
+            // 図形・刻印の引き継ぎ準備：各部材の作業面が、結合部材（基準部材の向き）の表(+1)/裏(-1)どちらにあたるか
+            const _sideInRef = (p) => {
+                const n = new THREE.Vector3(0, 0, 1).applyQuaternion(p.mesh.quaternion);
+                return (n.dot(refNormal) >= 0 ? 1 : -1) * _faceSign(p);
+            };
+            const _engraveSides = new Set(parts.filter(_hasEngraveDeco).map(_sideInRef));
+            if (_engraveSides.size > 1) {
+                showModal('刻印（文字・手書き・刻印モードの図形）が、表と裏の両方の面に分かれているため結合できません。\n（レーザーで刻印できるのは片面だけです）\n刻印をどちらか一方の面にそろえてから結合してください。');
+                return;
+            }
+            const _decoPart = parts.find(_hasAnyDeco);
+            const WM = _engraveSides.size === 1 ? [..._engraveSides][0] : (_decoPart ? _sideInRef(_decoPart) : 1);
 
             pushState();
 
@@ -4687,6 +4890,28 @@ function runAutoJoint(selectedIds) {
             const w = maxX - minX, h = maxY - minY;
             const cxL = (minX + maxX) / 2, cyL = (minY + maxY) / 2;
             const d = Math.max(...parts.map(p => p.d || 2));
+
+            // 図形・刻印を結合部材の作業面座標へ写す（実物の位置・向きをそのまま保つ）
+            // 以前は結合すると図形・刻印がすべて消えていた
+            const _mapToMerged = (p, x, yDown) => {
+                const wpt = p.mesh.localToWorld(new THREE.Vector3(_faceSign(p) * (x - p.w / 2), p.h / 2 - yDown, 0));
+                const r = ref.mesh.worldToLocal(wpt);
+                return { x: w / 2 + WM * (r.x - cxL), y: h / 2 - (r.y - cyL) };
+            };
+            const mergedShapes = [], mergedEngs = [];
+            let _decoSeq = 0;
+            parts.forEach(p => {
+                const map = (x, y) => _mapToMerged(p, x, y);
+                (p.shapes || []).forEach(s => {
+                    const ns = _transferShape(s, map);
+                    if (ns) { ns.id = 'shp_' + Date.now() + '_m' + (_decoSeq++); mergedShapes.push(ns); }
+                });
+                (p.engravings || []).forEach(e => {
+                    const ne = _transferEngraving(e, p, map, h);
+                    ne.id = 'eng_' + Date.now() + '_m' + (_decoSeq++);
+                    mergedEngs.push(ne);
+                });
+            });
 
             // 3D メッシュ作成（バウンディングボックス中心、Y上向き、フリップなし）
             const threeShapes = result.map(poly => {
@@ -4732,7 +4957,7 @@ function runAutoJoint(selectedIds) {
                 mergedD: localD, mergedDBase: localD, w, h, d, mesh,
                 x2: -1, y2: -1, angle2: 0, in2D: false,
                 color2D: parts[0].color2D || '#dbeafe', flipped2D: false,
-                joints: [], engravings: [], shapes: [],
+                joints: [], engravings: mergedEngs, shapes: mergedShapes,
                 // 結合時の初期位置・回転を記録（解除時の座標復元に使用）
                 mergedInitPx: mesh.position.x,
                 mergedInitPy: mesh.position.y,
@@ -4741,7 +4966,7 @@ function runAutoJoint(selectedIds) {
                 mergedInitRy: mesh.quaternion.y,
                 mergedInitRz: mesh.quaternion.z,
                 mergedInitRw: mesh.quaternion.w,
-                mergedFlipX: false,  // 図形ミラー確定値（結合直後は素の向き）
+                mergedFlipX: WM < 0,  // 作業面（引き継いだ刻印がある面）が裏なら true
                 mergedFlipY: false
             };
 
@@ -4754,6 +4979,8 @@ function runAutoJoint(selectedIds) {
             });
             partsData = partsData.filter(p => !ids.includes(p.id));
             partsData.push(newPart);
+            update3DShapes(newPart);
+            update3DEngravings(newPart);
 
             selectPart(newId);
             checkOverlaps();
@@ -4761,10 +4988,14 @@ function runAutoJoint(selectedIds) {
             showModal('✅ 結合しました。');
         }
 
-function unmergePart(partId) {
+function unmergePart(partId, _confirmed) {
     const p = partsData.find(pt => pt.id === partId);
     if (!p || p.shapeType !== 'merged-part' || !p.originalParts || p.originalParts.length === 0) {
         showModal('この部材は結合解除できません。');
+        return;
+    }
+    if (_confirmed !== true && _hasAnyDeco(p)) {
+        showModal('結合を解除すると、図形・刻印は結合する前の各部材の状態に戻ります。\n（結合したあとに追加・移動・削除した図形や刻印は反映されません）\n解除しますか？', true, (ok) => { if (ok) unmergePart(partId, true); });
         return;
     }
     pushState();
@@ -5243,9 +5474,9 @@ function confirmJoint() {
             const arcCenter = Math.atan2(seamDiscLocal.y, seamDiscLocal.x);
             const initialAngle = is360kerf ? arcCenter : arcCenter - theta / 2;
             const arcSpan = is360kerf ? 2 * Math.PI : theta;
-            setJoint(B2, 'face_' + Date.now(), { type: 'hole', holePattern: 'circular', circularCenterX: cx, circularCenterY: cy, circularRadius: Math.max(1, R_inner), count, depth: A.d, phase: 1 - clickedPhase, mateId: A.id, initialAngle, arcSpan });
+            setJoint(B2, _newFaceKey(), { type: 'hole', holePattern: 'circular', circularCenterX: cx, circularCenterY: cy, circularRadius: Math.max(1, R_inner), count, depth: A.d, phase: 1 - clickedPhase, mateId: A.id, initialAngle, arcSpan });
         } else {
-            setJoint(bestFace.part, 'face_' + Date.now(), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1 - clickedPhase, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
+            setJoint(bestFace.part, _newFaceKey(), { type: 'hole', axis: bestFace.axis, count, depth: A.d, phase: 1 - clickedPhase, mateId: A.id, offsetStart: bestFace.offsetStart, offsetEnd: bestFace.offsetEnd, facePos: bestFace.facePos });
         }
         rebuildGeometry(A); 
         rebuildGeometry(bestFace.part); 
@@ -5260,7 +5491,7 @@ function confirmJoint() {
         // 辺側と面側の長さを強制一致
         const _mrfFaceLen = bestReverseFace.offsetEnd - bestReverseFace.offsetStart;
         const _mrfEdgeMid = (bestReverseFace.sB + bestReverseFace.eB) / 2;
-        setJoint(A, 'face_' + Date.now(), { type: 'hole', axis: bestReverseFace.axis, count: count, depth: B.d, phase: 1 - clickedPhase, mateId: B.id, offsetStart: bestReverseFace.offsetStart, offsetEnd: bestReverseFace.offsetEnd, facePos: bestReverseFace.facePos });
+        setJoint(A, _newFaceKey(), { type: 'hole', axis: bestReverseFace.axis, count: count, depth: B.d, phase: 1 - clickedPhase, mateId: B.id, offsetStart: bestReverseFace.offsetStart, offsetEnd: bestReverseFace.offsetEnd, facePos: bestReverseFace.facePos });
         setJoint(B, edgeB, { type: 'edge', count: count, depth: A.d, phase: clickedPhase, mateId: A.id, offsetStart: _mrfEdgeMid - _mrfFaceLen / 2, offsetEnd: _mrfEdgeMid + _mrfFaceLen / 2 });
         rebuildGeometry(A); 
         rebuildGeometry(B); 
@@ -5399,7 +5630,13 @@ function confirmJoint() {
             pushState();
             const p = partsData.find(pt => pt.id === selectedId);
             const step = (axis === 'z' && p.shapeType === 'triangle') ? (5 * Math.PI / 180) : (Math.PI / 2);
-            p.mesh.rotation[axis] += step;
+            if (axis === 'z') {
+                // 「時計回り」は今の視点から見て時計回りになるように向きを決める
+                // （板の表(+Z)がこちらを向いているときに +回転すると反時計回りに見えるため）
+                p.mesh.rotateZ(_cameraSeesBack(p) ? step : -step);
+            } else {
+                p.mesh.rotation[axis] += step;
+            }
             p.mesh.updateMatrixWorld(); const box = new THREE.Box3().setFromObject(p.mesh); if (box.min.y < 0) p.mesh.position.y += (0 - box.min.y);
             checkOverlaps();
         }
@@ -5537,6 +5774,9 @@ function confirmJoint() {
         function setupKeyboard() {
             window.addEventListener('keydown', (e) => {
                 if (document.activeElement.tagName === 'INPUT' || jointMode || !selectedId || selectingFor2D) return;
+                // 木取り図タブでは矢印キーは木取り図の板を動かす（見えていない3Dの板は動かさない）
+                const _p2d = document.getElementById('panel-2d');
+                if (_p2d && _p2d.classList.contains('active')) return;
                 const p = partsData.find(pt => pt.id === selectedId);
                 const stepAmount = 1;
                 const dir = new THREE.Vector3(); camera.getWorldDirection(dir); dir.y = 0; dir.normalize();
@@ -5580,17 +5820,15 @@ function confirmJoint() {
             if (!selected2DId) return;
             const p = partsData.find(pt => pt.id === selected2DId);
             if (!p) return;
-            if ((p.engravings || []).length > 0) {
-                showModal('この板には刻印があるため、裏返せません。\n（刻印がある面を「表」として木取り図に出力します）');
+            if (_hasEngraveDeco(p)) {
+                showModal('この板には刻印（文字・手書き・刻印モードの図形）があるため、裏返せません。\n（刻印がある面を上にしてレーザー加工するため、その面を木取り図に出しています）');
                 return;
             }
             pushState();
-            if (p.shapeType === 'merged-part') {
-                // 結合部材は mergedFlipX で視覚反転を管理（render2D が mergedFlipX を使う）
-                p.mergedFlipX = !p.mergedFlipX;
-            } else {
-                p.flipped2D = !p.flipped2D;
-            }
+            // 図形の座標は「木取り図に出す面」基準なので、裏返すときは左右反転して実物の穴位置を保つ
+            p.shapes = (p.shapes || []).map(s => _mirrorShapeX(s, p.w));
+            _setFlipped(p, !_isFlipped(p));   // 結合部材は mergedFlipX、通常板は flipped2D
+            update3DShapes(p);
             update3DEngravings(p);
             update2DSelectionUI();
             render2D();
@@ -5634,7 +5872,8 @@ function confirmJoint() {
             const x2 = (tx !== undefined) ? tx : p.x2;
             const y2 = (ty !== undefined) ? ty : p.y2;
             const angle = (ang !== undefined) ? ang : p.angle2;
-            const flipped = (flip !== undefined) ? flip : p.flipped2D;
+            // 木取り図の表示と同じ判定（結合部材は mergedFlipX）
+            const flipped = (flip !== undefined) ? flip : _isFlipped(p);
             const rawOuter = getOutlinePts(p);
             // getOutlinePts は「数学座標系 Y上向き」で返す。
             // rect/kerf は buildBoardOutline を使い Y反転しても同じBBになるため変換不要。
@@ -6098,8 +6337,23 @@ function confirmJoint() {
             if (p) rotatePart2D(p);
         }
 
-        function updateFit() { pushState(); fitClearance = parseFloat(document.getElementById('jointFit').value) || 0; partsData.forEach(p => rebuildGeometry(p)); render2D(); }
-        function updateTighten() { pushState(); jointTighten = parseFloat(document.getElementById('jointTighten').value) ?? 0.09; partsData.forEach(p => rebuildGeometry(p)); render2D(); }
+        // 空欄・不正な値のときは標準値に戻す（以前は「しまりしろ」を空にすると形状が NaN で壊れていた）
+        function updateFit() {
+            pushState();
+            const el = document.getElementById('jointFit');
+            const v = parseFloat(el.value);
+            fitClearance = Number.isFinite(v) ? v : 0.1;
+            if (!Number.isFinite(v)) el.value = fitClearance;
+            partsData.forEach(p => rebuildGeometry(p)); render2D();
+        }
+        function updateTighten() {
+            pushState();
+            const el = document.getElementById('jointTighten');
+            const v = parseFloat(el.value);
+            jointTighten = Number.isFinite(v) ? v : 0.17;
+            if (!Number.isFinite(v)) el.value = jointTighten;
+            partsData.forEach(p => rebuildGeometry(p)); render2D();
+        }
 
         function fitCanvas2D() {
             const view = document.getElementById('view-2d');
@@ -6135,35 +6389,41 @@ function confirmJoint() {
             updateBoard2D();
         }
 
+        // 継ぎ手の穴を「表(+Z)から見た板ローカル座標・y下向き」で返す（木取り図とSVG出力で共用）
+        // 裏面表示のときは、外形と同じ左右反転を呼び出し側でまとめてかける
+        function _holesLocal2D(p) {
+            // すべての形状で同じ穴を返す（以前のSVG出力と同じ。木取り図にも同じ穴を表示して出力と一致させる）
+            const { holesData: rawHoles } = buildBoardOutline(p.w, p.h, jointsMap(p));
+            return rawHoles.map(h => {
+                // y上向き → y下向き（円弧は角度も反転）
+                if (h.type === 'arcSeg') return { ...h, cy: p.h - h.cy, aStart: -h.aEnd, aEnd: -h.aStart };
+                if (h.isRotated) return { ...h, cy: p.h - h.cy, angle: -(h.angle || 0) };
+                return { x: h.x, y: p.h - h.y - h.h, w: h.w, h: h.h };
+            }).filter(h => {
+                // 矩形穴が板の範囲（0～p.w, 0～p.h）に収まっているか確認
+                if (h.type === 'arcSeg' || h.isRotated) return true;
+                return h.w > 0 && h.h > 0 && h.x < p.w && h.y < p.h && h.x + h.w > 0 && h.y + h.h > 0;
+            });
+        }
+        // 円弧セグメント穴のSVGパス（y下向き座標）
+        function _arcSegPathD(hole) {
+            const { cx, cy, r1, r2, aStart, aEnd } = hole;
+            const x1 = cx + r1 * Math.cos(aStart), y1 = cy + r1 * Math.sin(aStart);
+            const x2 = cx + r1 * Math.cos(aEnd),   y2 = cy + r1 * Math.sin(aEnd);
+            const x3 = cx + r2 * Math.cos(aEnd),   y3 = cy + r2 * Math.sin(aEnd);
+            const x4 = cx + r2 * Math.cos(aStart), y4 = cy + r2 * Math.sin(aStart);
+            const laf = (aEnd - aStart) > Math.PI ? 1 : 0;
+            return `M ${x1.toFixed(2)},${y1.toFixed(2)} A ${r1.toFixed(2)} ${r1.toFixed(2)} 0 ${laf} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L ${x3.toFixed(2)},${y3.toFixed(2)} A ${r2.toFixed(2)} ${r2.toFixed(2)} 0 ${laf} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z`;
+        }
+
         function render2D() {
             if (!partsLayer) return; partsLayer.innerHTML = '';
             partsData.filter(p => p.in2D).forEach((p, index) => {
-                const isRectLike = !p.shapeType || p.shapeType === 'rect' || p.shapeType === 'kerf' || p.shapeType === 'ellipse' || p.shapeType === 'merged-part' || p.shapeType === 'arch';
-                const { holesData: rawHoles } = isRectLike ? buildBoardOutline(p.w, p.h, jointsMap(p)) : { holesData: [] };
-                // 結合部材の図形ミラーは確定値を使う（メッシュ回転からの毎回計算をやめる）
-                let effectiveFlip = p.flipped2D;
-                let effectiveYFlip = false;
-                if (p.shapeType === 'merged-part') {
-                    effectiveFlip  = !!p.mergedFlipX;
-                    effectiveYFlip = !!p.mergedFlipY;
-                }
-                // 裏面（flipped2D=true）は2Dでその面を表として扱うためX反転
-                const shouldFlip = p.shapeType === 'merged-part' ? !!p.mergedFlipX : !!p.flipped2D;
-                const _rh = shouldFlip ? rawHoles.map(h => {
-                    if (h.type === 'arcSeg') return { ...h, cx: p.w - h.cx, aStart: Math.PI - h.aEnd, aEnd: Math.PI - h.aStart };
-                    if (h.isRotated) return { ...h, cx: p.w - h.cx, angle: 180 - (h.angle || 0) };
-                    return { x: p.w - h.x - h.w, y: h.y, w: h.w, h: h.h };
-                }) : rawHoles;
-                // Y軸反転（SVGはy下向き）＆板の範囲外の穴を除外
-                const holesData = _rh.map(h => {
-                    if (h.type === 'arcSeg') return { ...h, cy: p.h - h.cy, aStart: -h.aEnd, aEnd: -h.aStart };
-                    if (h.isRotated) return { ...h, cy: p.h - h.cy, angle: -(h.angle || 0) };
-                    return { x: h.x, y: p.h - h.y - h.h, w: h.w, h: h.h };
-                }).filter(h => {
-                    // 矩形穴が板の範囲（0～p.w, 0～p.h）に収まっているか確認
-                    if (h.type === 'arcSeg' || h.isRotated) return true;
-                    return h.w > 0 && h.h > 0 && h.x < p.w && h.y < p.h && h.x + h.w > 0 && h.y + h.h > 0;
-                });
+                // 裏面（flipped2D / mergedFlipX = true）は、その面を上にした状態（外形を左右反転）で表示する
+                const shouldFlip = _isFlipped(p);
+                // 継ぎ手の穴は板ローカル（表から見た）座標のまま、外形と同じ反転グループ内に描く
+                // （以前は穴だけ二重に反転され、裏面の板でスロットが3Dと左右逆の位置に描かれていた）
+                const holesData = _holesLocal2D(p);
 
                 const g = document.createElementNS(SVG_NS, 'g'); g.setAttribute('class', 'part-group'); g.setAttribute('id', '2d_' + p.id);
                 const cx = p.w / 2; const cy = p.h / 2;
@@ -6203,16 +6463,9 @@ function confirmJoint() {
                 holesData.forEach(hole => {
                     if (hole.type === 'arcSeg') {
                         // 円弧セグメント穴をSVGパスで描画（Y軸はSVGと一致した方向）
-                        const { cx, cy, r1, r2, aStart, aEnd } = hole;
-                        const x1 = cx + r1 * Math.cos(aStart), y1 = cy + r1 * Math.sin(aStart);
-                        const x2 = cx + r1 * Math.cos(aEnd),   y2 = cy + r1 * Math.sin(aEnd);
-                        const x3 = cx + r2 * Math.cos(aEnd),   y3 = cy + r2 * Math.sin(aEnd);
-                        const x4 = cx + r2 * Math.cos(aStart), y4 = cy + r2 * Math.sin(aStart);
-                        const laf = (aEnd - aStart) > Math.PI ? 1 : 0;
-                        const d = `M ${x1.toFixed(2)},${y1.toFixed(2)} A ${r1.toFixed(2)} ${r1.toFixed(2)} 0 ${laf} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L ${x3.toFixed(2)},${y3.toFixed(2)} A ${r2.toFixed(2)} ${r2.toFixed(2)} 0 ${laf} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z`;
                         const hp = document.createElementNS(SVG_NS, 'path');
                         hp.setAttribute('class', 'part-hole');
-                        hp.setAttribute('d', d);
+                        hp.setAttribute('d', _arcSegPathD(hole));
                         holesContainer.appendChild(hp);
                     } else {
                         const h = document.createElementNS(SVG_NS, 'rect'); h.setAttribute('class', 'part-hole');
@@ -6264,6 +6517,8 @@ function confirmJoint() {
                         el = document.createElementNS(SVG_NS, 'path');
                         el.setAttribute('d', s.d);
                         el.setAttribute('fill-rule', 'evenodd');
+                        // 結合図形は作業面の絶対座標。_mirGの反転を打ち消して3Dと同じ位置に描く
+                        if (shouldFlip) el.setAttribute('transform', `translate(${p.w},0) scale(-1,1)`);
                     } else if (s.type === 'circle') {
                         el = document.createElementNS(SVG_NS, 'circle');
                         el.setAttribute('cx', _ssx); el.setAttribute('cy', s.y); el.setAttribute('r', s.r);
@@ -6276,9 +6531,10 @@ function confirmJoint() {
                         el.setAttribute('x', _ssx - (s.w || 20) / 2); el.setAttribute('y', s.y - (s.h || 20) / 2);
                         el.setAttribute('width', s.w || 20); el.setAttribute('height', s.h || 20);
                     } else {
-                        const pts = getShapePolygonPts(s);
+                        const pts = getShapePolygonPts(s) || [];
                         el = document.createElementNS(SVG_NS, 'polygon');
-                        el.setAttribute('points', pts.map(p2 => `${_ssx + p2.x},${s.y + p2.y}`).join(' '));
+                        // shouldFlip時は形の向きも_mirGで反転されるので、点の向きを逆にして打ち消す
+                        el.setAttribute('points', pts.map(p2 => `${_ssx + (shouldFlip ? -p2.x : p2.x)},${s.y + p2.y}`).join(' '));
                     }
                     el.setAttribute('stroke', s.mode === 'cut' ? '#000' : '#0055ff');
                     el.setAttribute('stroke-width', '0.7');
@@ -6455,9 +6711,9 @@ function confirmJoint() {
                     const dx = m.x - dragShpMouseStart.x, dy = m.y - dragShpMouseStart.y;
                     const pt = partsData.find(p => p.id === dragShpPartId);
                     if (!pt) return;
-                    const _sfDrag = pt.shapeType === 'merged-part' ? !!pt.mergedFlipX : !!pt.flipped2D;
+                    // 木取り図には作業面がそのまま表示されているので、裏面の板でもマウスと同じ向きに動かす
                     const a = pt.angle2 * Math.PI / 180;
-                    const dxL = (_sfDrag ? -1 : 1) * (dx * Math.cos(a) + dy * Math.sin(a));
+                    const dxL = dx * Math.cos(a) + dy * Math.sin(a);
                     const dyL = -dx * Math.sin(a) + dy * Math.cos(a);
                     if (isPeg && pegStarts) {
                         // パンチング：全穴を一括移動（クランプなし）
@@ -6540,8 +6796,8 @@ function confirmJoint() {
                     const eng = (part?.engravings || []).find(en => en.id === dragEngId);
                     if (eng) {
                         const a = part.angle2 * Math.PI / 180;
-                        const _sfEngDrag = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-                        const lsx = (_sfEngDrag ? -1 : 1) * (dx * Math.cos(a) + dy * Math.sin(a));
+                        // 裏面の板でもマウスと同じ向きに動かす（作業面がそのまま表示されている）
+                        const lsx = dx * Math.cos(a) + dy * Math.sin(a);
                         const lsy = -dx * Math.sin(a) + dy * Math.cos(a);
                         eng.x = dragEngStart.x + lsx;
                         eng.y = dragEngStart.y - lsy;
@@ -6769,9 +7025,72 @@ function confirmJoint() {
             return result;
         }
 
-        async function exportLaserSVG() {
+        // 継ぎ手の穴をSVGの<path>群にする。穴は板ローカル（表から見た, y下向き）座標で書き、
+        // 外形と同じ transform（配置・回転・裏面なら左右反転）をかける
+        function _holesSvgPaths(p, tf) {
+            let out = '';
+            _holesLocal2D(p).forEach(hole => {
+                let hd;
+                if (hole.type === 'arcSeg') {
+                    hd = _arcSegPathD(hole);
+                } else if (hole.isRotated) {
+                    const a = (hole.angle || 0) * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
+                    const hw = hole.w / 2, hh = hole.h / 2;
+                    hd = 'M' + [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([dx, dy]) =>
+                        `${(hole.cx + dx * ca - dy * sa).toFixed(2)},${(hole.cy + dx * sa + dy * ca).toFixed(2)}`).join(' L') + ' Z';
+                } else {
+                    // 面接合スロットをボード内部にクリップ（ボード外縁の黒線が指継ぎタブを切断しないように）
+                    const hx = Math.max(0, hole.x), hy = Math.max(0, hole.y);
+                    const hx2 = Math.min(p.w, hole.x + hole.w), hy2 = Math.min(p.h, hole.y + hole.h);
+                    if (!(hx2 > hx && hy2 > hy)) return; // 板内部に残る面積なし
+                    hd = `M${hx.toFixed(2)},${hy.toFixed(2)} L${hx2.toFixed(2)},${hy.toFixed(2)} L${hx2.toFixed(2)},${hy2.toFixed(2)} L${hx.toFixed(2)},${hy2.toFixed(2)} Z`;
+                }
+                out += `    <path d="${hd}" transform="${tf}" />\n`;
+            });
+            return out;
+        }
+
+        // 刻印（文字・手書き・刻印モードの図形）が板からはみ出していないか、木取り図の表示から調べる
+        function _findEngraveOverflowParts(parts) {
+            const names = [];
+            parts.forEach(p => {
+                const g = document.getElementById('2d_' + p.id);
+                const outline = g ? g.querySelector('.part-outline') : null;
+                if (!outline || !outline.getCTM()) return;
+                const els = [...g.querySelectorAll('.engraving-group')];
+                g.querySelectorAll('.shape-group').forEach(sg => {
+                    const s = (p.shapes || []).find(x => x.id === sg.getAttribute('data-shape-id'));
+                    if (s && s.mode !== 'cut') { const v = sg.firstElementChild; if (v) els.push(v); }
+                });
+                const toOutline = outline.getCTM().inverse();
+                const over = els.some(el => {
+                    let bb; try { bb = el.getBBox(); } catch (e) { return false; }
+                    if (!bb || (bb.width === 0 && bb.height === 0) || !el.getCTM()) return false;
+                    const m = toOutline.multiply(el.getCTM());
+                    const ins = Math.min(0.3, bb.width / 4, bb.height / 4); // 線の太さ程度は許容
+                    const xs = [bb.x + ins, bb.x + bb.width / 2, bb.x + bb.width - ins];
+                    const ys = [bb.y + ins, bb.y + bb.height / 2, bb.y + bb.height - ins];
+                    return xs.some(x => ys.some(y => {
+                        const q = new DOMPoint(x, y).matrixTransform(m);
+                        if (q.x < -0.01 || q.y < -0.01 || q.x > p.w + 0.01 || q.y > p.h + 0.01) return true;
+                        try { return !outline.isPointInFill(q); } catch (e) { return false; }
+                    }));
+                });
+                if (over) names.push(p.name);
+            });
+            return names;
+        }
+
+        async function exportLaserSVG(skipOverflowCheck) {
             const outputParts = partsData.filter(p => p.in2D);
             if (outputParts.length === 0) { showModal("木取り図に部品がありません。"); return; }
+            if (skipOverflowCheck !== true) {
+                const overNames = _findEngraveOverflowParts(outputParts);
+                if (overNames.length > 0) {
+                    showModal(`次の板で、刻印（文字・手書き・刻印の図形）が板の外にはみ出しています。\n${overNames.join('、')}\n\n木取り図では板の外は隠れて見えますが、SVGにははみ出した部分も出力され、レーザーが板の外（他の板）に刻印してしまうことがあります。\nこのまま出力しますか？`, true, (ok) => { if (ok) exportLaserSVG(true); });
+                    return;
+                }
+            }
             let defs = '';
             let paths = '';
             outputParts.forEach(p => {
@@ -6788,38 +7107,19 @@ function confirmJoint() {
                         : `translate(${p.x2},${p.y2}) rotate(${p.angle2},${cx},${cy})`;
                     defs += `  <clipPath id="clip-${p.id}"><path d="${localD}" transform="${mpTf}" /></clipPath>\n`;
                     paths += `    <path d="${localD}" transform="${mpTf}" />\n`;
-                    // 面接合穴を出力（buildBoardOutline から holesData を取得）
-                    const { holesData: mpHolesRaw } = buildBoardOutline(p.w, p.h, jointsMap(p));
-                    // mpEffFlip/mpEffYFlipに応じてX/Y反転（穴は mpTf 経由でなく座標直接展開のため）
-                    const mpHoles = mpHolesRaw.map(h => ({
-                        x: mpEffFlip ? p.w - h.x - h.w : h.x,
-                        y: mpEffYFlip ? h.y : (p.h - h.y - h.h),
-                        w: h.w, h: h.h
-                    }));
-                    mpHoles.forEach(hole => {
-                        const hx = Math.max(0, hole.x); const hy = Math.max(0, hole.y);
-                        const hx2 = Math.min(p.w, hole.x + hole.w); const hy2 = Math.min(p.h, hole.y + hole.h);
-                        if (hx2 <= hx || hy2 <= hy) return;
-                        const hPts = [{ x: hx, y: hy }, { x: hx2, y: hy }, { x: hx2, y: hy2 }, { x: hx, y: hy2 }];
-                        const hd = 'M' + hPts.map(pt => {
-                            const rx2 = (pt.x - cx) * Math.cos(rad) - (pt.y - cy) * Math.sin(rad) + cx;
-                            const ry2 = (pt.x - cx) * Math.sin(rad) + (pt.y - cy) * Math.cos(rad) + cy;
-                            return `${(p.x2 + rx2).toFixed(2)},${(p.y2 + ry2).toFixed(2)}`;
-                        }).join(' L') + ' Z';
-                        paths += `    <path d="${hd}" />\n`;
-                    });
+                    // 面接合穴を出力（外形と同じ変換 mpTf をかける＝木取り図と同じ）
+                    paths += _holesSvgPaths(p, mpTf);
                     return;
                 }
-                const { outerPts: rawOuter, holesData: rawHoles } = buildBoardOutline(p.w, p.h, jointsMap(p));
+                const { outerPts: rawOuter } = buildBoardOutline(p.w, p.h, jointsMap(p));
                 const _svgShouldFlip = p.shapeType === 'merged-part' ? !!p.mergedFlipX : !!p.flipped2D;
                 const outerPts = _svgShouldFlip
                     ? rawOuter.map(pt => ({ x: p.w - pt.x, y: p.h - pt.y }))
                     : rawOuter.map(pt => ({ x: pt.x, y: p.h - pt.y }));
-                const holesData = (_svgShouldFlip ? rawHoles.map(h => {
-                    if (h.type === 'arcSeg') return { ...h, cx: p.w - h.cx, cy: p.h - h.cy, aStart: Math.PI - h.aEnd, aEnd: Math.PI - h.aStart };
-                    if (h.isRotated) return { ...h, cx: p.w - h.cx, cy: p.h - h.cy, angle: 180 - (h.angle || 0) };
-                    return { x: p.w - h.x - h.w, y: p.h - h.y - h.h, w: h.w, h: h.h };
-                }) : rawHoles).map(h => h.type === 'arcSeg' ? h : ({ x: h.x, y: p.h - h.y - h.h, w: h.w, h: h.h }));
+                // 穴・外形に共通の変換（裏面なら左右反転）
+                const _partTf = _svgShouldFlip
+                    ? `translate(${p.x2},${p.y2}) rotate(${p.angle2},${cx},${cy}) translate(${p.w},0) scale(-1,1)`
+                    : `translate(${p.x2},${p.y2}) rotate(${p.angle2},${cx},${cy})`;
                 if (isRect) {
                     const d = 'M' + outerPts.map(pt => {
                         const rx = (pt.x - cx) * Math.cos(rad) - (pt.y - cy) * Math.sin(rad) + cx; const ry = (pt.x - cx) * Math.sin(rad) + (pt.y - cy) * Math.cos(rad) + cy;
@@ -6836,32 +7136,8 @@ function confirmJoint() {
                     paths += `    <path d="${localD}" transform="${_outlineTf}" />\n`;
                 }
 
-                holesData.forEach(hole => {
-                    if (hole.type === 'arcSeg') {
-                        // 円弧セグメント穴：ローカル座標＋transformで出力
-                        const { cx: hcx, cy: hcy, r1, r2, aStart, aEnd } = hole;
-                        const x1 = hcx + r1*Math.cos(aStart), y1 = hcy + r1*Math.sin(aStart);
-                        const x2 = hcx + r1*Math.cos(aEnd),   y2 = hcy + r1*Math.sin(aEnd);
-                        const x3 = hcx + r2*Math.cos(aEnd),   y3 = hcy + r2*Math.sin(aEnd);
-                        const x4 = hcx + r2*Math.cos(aStart), y4 = hcy + r2*Math.sin(aStart);
-                        const laf = (aEnd - aStart) > Math.PI ? 1 : 0;
-                        const hd = `M ${x1.toFixed(2)},${y1.toFixed(2)} A ${r1.toFixed(2)} ${r1.toFixed(2)} 0 ${laf} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L ${x3.toFixed(2)},${y3.toFixed(2)} A ${r2.toFixed(2)} ${r2.toFixed(2)} 0 ${laf} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z`;
-                        paths += `    <path d="${hd}" transform="translate(${p.x2},${p.y2}) rotate(${p.angle2},${cx},${cy})" />\n`;
-                    } else {
-                        // 面接合スロットをボード内部にクリップ（ボード外縁の黒線が指継ぎタブを切断しないように）
-                        const hx = Math.max(0, hole.x);
-                        const hy = Math.max(0, hole.y);
-                        const hx2 = Math.min(p.w, hole.x + hole.w);
-                        const hy2 = Math.min(p.h, hole.y + hole.h);
-                        if (hx2 <= hx || hy2 <= hy) return; // 板内部に残る面積なし
-                        const hPts = [{ x: hx, y: hy }, { x: hx2, y: hy }, { x: hx2, y: hy2 }, { x: hx, y: hy2 }];
-                        const hd = 'M' + hPts.map(pt => {
-                            const rx = (pt.x - cx) * Math.cos(rad) - (pt.y - cy) * Math.sin(rad) + cx; const ry = (pt.x - cx) * Math.sin(rad) + (pt.y - cy) * Math.cos(rad) + cy;
-                            return `${(p.x2 + rx).toFixed(2)},${(p.y2 + ry).toFixed(2)}`;
-                        }).join(' L') + ' Z';
-                        paths += `    <path d="${hd}" />\n`;
-                    }
-                });
+                // 継ぎ手の穴（木取り図と同じく、外形と同じ変換をかけて出力）
+                paths += _holesSvgPaths(p, _partTf);
 
                 // カーフスリット線をSVG出力（rotationを考慮した座標に変換）
                 getKerfLines(p).forEach(line => {
@@ -6899,8 +7175,9 @@ function confirmJoint() {
                     let shapeD;
                     if (s.type === 'merged') {
                         // 結合図形: clip-path に頼る（幾何クリップは複雑なので従来通り）
-                        // _shapeGroupTf グループ内に配置するのでtransformは不要（グループが担う）
-                        shapeD = `<path d="${s.d}" fill-rule="evenodd" />`;
+                        // 作業面の絶対座標なので、裏面のときはグループの左右反転を打ち消す（木取り図・3Dと同じ位置）
+                        const _mTf = _svgShouldFlip2 ? ` transform="translate(${p.w},0) scale(-1,1)"` : '';
+                        shapeD = `<path d="${s.d}" fill-rule="evenodd"${_mTf} />`;
                         if (s.mode === 'cut') boardCutPaths += '      ' + shapeD.replace(' />', ' fill="white" />') + '\n';
                         else boardEngPaths += '      ' + shapeD + '\n';
                         return;
@@ -6940,7 +7217,7 @@ function confirmJoint() {
                             shapeD = `<path d="${polyToD(corners.map(pt=>rotPt(pt.x,pt.y)))}" fill="white" />`;
                         } else {
                             const lpts = getShapePolygonPts(s);
-                            if (lpts) shapeD = `<path d="${polyToD(lpts.map(lp=>rotPt(_ssx+lp.x,s.y+lp.y)))}" fill="white" />`;
+                            if (lpts) shapeD = `<path d="${polyToD(lpts.map(lp=>rotPt(_ssx+(_svgShouldFlip2 ? -lp.x : lp.x),s.y+lp.y)))}" fill="white" />`;
                         }
                         if (shapeD) boardCutPaths += '      ' + shapeD + '\n';
                         return;
@@ -6959,7 +7236,7 @@ function confirmJoint() {
                         shapeD = `<path d="${polyToD(corners.map(pt=>rotPt(pt.x,pt.y)))}" />`;
                     } else {
                         const lpts = getShapePolygonPts(s);
-                        if (lpts) shapeD = `<path d="${polyToD(lpts.map(lp=>rotPt(_ssx+lp.x,s.y+lp.y)))}" />`;
+                        if (lpts) shapeD = `<path d="${polyToD(lpts.map(lp=>rotPt(_ssx+(_svgShouldFlip2 ? -lp.x : lp.x),s.y+lp.y)))}" />`;
                     }
                     if (!shapeD) return;
                     const _isFilled = s.type === 'square' || s.type === 'star';
@@ -7261,33 +7538,15 @@ function confirmJoint() {
             pushState();
 
             if (!part.shapes) part.shapes = [];
-            // 通常板でまだ図形が1つも無い場合のみ、カメラ向きから表面を判定してflipped2Dを設定
-            if ((part.shapes.length === 0) && (part.shapeType !== 'merged-part')) {
-                const mesh = scene ? scene.children.find(o => o.userData && o.userData.partId === part.id) : null;
-                if (mesh && camera) {
-                    const worldNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-                    const toCamera = new THREE.Vector3().subVectors(camera.position, mesh.position).normalize();
-                    part.flipped2D = worldNormal.dot(toCamera) < 0;
-                } else if (typeof part.flipped2D !== 'boolean') {
-                    part.flipped2D = false;
-                }
-            } else if ((part.shapes.length === 0) && ((part.engravings || []).length === 0) && (part.shapeType === 'merged-part')) {
-                // 結合部材で図形・刻印が両方0個のときだけ、追加の瞬間にカメラ向きからmergedFlipXを確定保存
-                const mesh = scene ? scene.children.find(o => o.userData && o.userData.partId === part.id) : null;
-                if (mesh && camera) {
-                    const worldNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-                    const toCamera = new THREE.Vector3().subVectors(camera.position, mesh.position).normalize();
-                    part.mergedFlipX = worldNormal.dot(toCamera) < 0;
-                }
-            } else if (typeof part.flipped2D !== 'boolean') {
-                part.flipped2D = false;
-            }
+            if (typeof part.flipped2D !== 'boolean') part.flipped2D = false;
             const type = document.getElementById('shape-type').value;
             const mode = document.getElementById('shape-mode').value;
+            // 作業面（木取り図に出す面）を決める：最初の飾りは今見ている面。刻印は今見ている面に入れる
+            const _faceRes = _prepareDecorationFace(part, mode === 'cut' ? 'cut' : 'engrave');
             // 中央に配置（あとで2Dビューでドラッグして位置調整）
             const x = part.w / 2;
             const y = part.h / 2;
-            const shape = { id: 'shp_' + Date.now(), type, mode, x, y };
+            const shape = { id: 'shp_' + Date.now(), type, mode, x, y, fv: 2 };
             if (type === 'circle') {
                 shape.r = (parseFloat(document.getElementById('shape-diameter').value) || 10) / 2;
             } else if (['rect','triangle','ellipse','diamond'].includes(type)) {
@@ -7302,23 +7561,12 @@ function confirmJoint() {
                 shape.r  = parseFloat(document.getElementById('shape-star-r').value)  || 20;
                 shape.ir = parseFloat(document.getElementById('shape-star-ir').value) || 8;
             }
-            {
-                const _flip3D_shp = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-                if (_flip3D_shp) {
-                    shape.applyMirror = false;
-                } else if (part.mesh && camera) {
-                    part.mesh.updateMatrixWorld(true);
-                    const _planeX_shp = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                    const _camR_shp = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                    shape.applyMirror = _planeX_shp.dot(_camR_shp) < 0;
-                } else {
-                    shape.applyMirror = false;
-                }
-            }
             part.shapes.push(shape);
             rebuildGeometry(part);
+            update3DEngravings(part);
             render2D();
             closeShapeModal(); // 追加後にモーダルを閉じる
+            if (_faceRes === 'other-face') _otherFaceNotice();
         }
 
         function removeShape(partId, shapeId) {
@@ -7346,25 +7594,12 @@ function confirmJoint() {
             const part = partsData.find(p => p.id === selectedId || p.id === _shapeEditPartId);
             if (!part) return;
             pushState();
-            // 通常板でまだ図形・刻印・パンチング穴が1つも無い場合のみ、
-            // カメラ向きから表面を判定してflipped2Dを設定する
-            const _existShapes     = (part.shapes     || []).filter(s => !s._pegboard);
-            const _existEngravings = (part.engravings || []);
-            const _existPegboard   = (part.shapes     || []).filter(s =>  s._pegboard);
-            if (_existShapes.length === 0 && _existEngravings.length === 0 && _existPegboard.length === 0
-                && part.shapeType !== 'merged-part') {
-                const mesh = scene ? scene.children.find(o => o.userData && o.userData.partId === part.id) : null;
-                if (mesh && camera) {
-                    const worldNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-                    const toCamera = new THREE.Vector3().subVectors(camera.position, mesh.position).normalize();
-                    part.flipped2D = worldNormal.dot(toCamera) < 0;
-                } else if (typeof part.flipped2D !== 'boolean') {
-                    part.flipped2D = false;
-                }
-            } else if (typeof part.flipped2D !== 'boolean') {
-                part.flipped2D = false;
-            }
+            if (typeof part.flipped2D !== 'boolean') part.flipped2D = false;
             if (!part.shapes) part.shapes = [];
+            // 既存のパンチング穴は作り直すので先に外してから、作業面（木取り図に出す面）を決める
+            part.shapes = part.shapes.filter(s => !s._pegboard);
+            const _pegMode = document.getElementById('pegboard-mode').value;
+            const _faceRes = _prepareDecorationFace(part, _pegMode === 'cut' ? 'cut' : 'engrave');
             const cols = parseInt(document.getElementById('pegboard-cols').value) || 5;
             const rows = parseInt(document.getElementById('pegboard-rows').value) || 5;
             const r = 2.5; // 直径5mm固定
@@ -7374,26 +7609,19 @@ function confirmJoint() {
             const totalH = (rows - 1) * pitch;
             const ox = Math.max(r, (part.w - totalW) / 2);
             const oy = Math.max(r, (part.h - totalH) / 2);
-            const mode = document.getElementById('pegboard-mode').value;
-            const _flip3D_peg = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-            let _pegApplyMirror = false;
-            if (!_flip3D_peg && part.mesh && camera) {
-                part.mesh.updateMatrixWorld(true);
-                const _planeX_peg = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                const _camR_peg = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                _pegApplyMirror = _planeX_peg.dot(_camR_peg) < 0;
-            }
-            part.shapes = part.shapes.filter(s => !s._pegboard);
+            const mode = _pegMode;
             for (let row = 0; row < rows; row++) {
                 for (let col = 0; col < cols; col++) {
                     const cx = ox + col * pitch;
                     const cy = oy + row * pitch;
-                    part.shapes.push({ id: 'shp_' + Date.now() + '_' + row + '_' + col, type: 'circle', mode, x: cx, y: cy, r, _pegboard: true, applyMirror: _pegApplyMirror });
+                    part.shapes.push({ id: 'shp_' + Date.now() + '_' + row + '_' + col, type: 'circle', mode, x: cx, y: cy, r, _pegboard: true, fv: 2 });
                 }
             }
             rebuildGeometry(part);
+            update3DEngravings(part);
             render2D();
             updateShapeList();
+            if (_faceRes === 'other-face') _otherFaceNotice();
         }
 
         function updateShapeList() {
@@ -7510,23 +7738,9 @@ function confirmJoint() {
             const engs = part.engravings || [];
             if (engs.length === 0) return;
 
-            const _flip3D = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-            const engSide = _flip3D ? -1 : 1;
-
-            let faceAngle = 0;
-            if (part.mesh) {
-                part.mesh.updateMatrixWorld(true);
-                const q = part.mesh.quaternion;
-                const qInv = q.clone().invert();
-                const faceNW = new THREE.Vector3(0, 0, engSide).applyQuaternion(q);
-                const wUp = new THREE.Vector3(0, 1, 0);
-                const pUp = wUp.clone().sub(faceNW.clone().multiplyScalar(wUp.dot(faceNW)));
-                if (pUp.lengthSq() > 0.01) {
-                    pUp.normalize();
-                    const v = pUp.clone().applyQuaternion(qInv);
-                    faceAngle = Math.atan2(-engSide * v.x, v.y);
-                }
-            }
+            // 刻印は作業面の座標で保存されている。木取り図・SVGと同じ位置・向きで描く
+            // （カメラの向きや板の向きで勝手に反転・回転させない）
+            const engSide = _faceSign(part);
 
             const res = 4;
             const cw = Math.max(1, Math.round(part.w * res));
@@ -7536,21 +7750,9 @@ function confirmJoint() {
             const ctx = off.getContext('2d');
 
             engs.forEach(eng => {
-                // 旧データ互換: applyMirrorが未保存の場合はカメラから算出して保存
-                if (eng.applyMirror === undefined) {
-                    if (_flip3D) {
-                        eng.applyMirror = false;
-                    } else if (part.mesh && camera) {
-                        part.mesh.updateMatrixWorld(true);
-                        const _planeX = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                        const _camR = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                        eng.applyMirror = _planeX.dot(_camR) < 0;
-                    } else { eng.applyMirror = false; }
-                }
                 ctx.save();
-                if (eng.applyMirror) { ctx.translate(cw, 0); ctx.scale(-1, 1); }
                 ctx.translate(eng.x * res, (part.h - eng.y) * res);
-                ctx.rotate((eng.rotation || 0) * Math.PI / 180 + faceAngle);
+                ctx.rotate((eng.rotation || 0) * Math.PI / 180);
                 ctx.scale((eng.flipped ? -1 : 1), 1);
                 if (eng.type === 'text') {
                     const fs = eng.size * res;
@@ -7587,7 +7789,6 @@ function confirmJoint() {
             const part = partsData.find(p => p.id === selectedId);
             if (!part) return;
             if (!part.engravings) part.engravings = [];
-            const isFirst = part.engravings.length === 0;
 
             let newEng = null;
             if (_engMode === 'text') {
@@ -7596,60 +7797,32 @@ function confirmJoint() {
                 const font = document.getElementById('eng-font').value;
                 const size = parseFloat(document.getElementById('eng-size').value) || 8;
                 const weight = document.getElementById('eng-weight').value;
-                newEng = { id: 'eng_' + Date.now(), type: 'text', text, font, size, weight, x: part.w / 2, y: part.h / 2, rotation: 0, flipped: false };
+                newEng = { id: 'eng_' + Date.now(), type: 'text', text, font, size, weight, x: part.w / 2, y: part.h / 2, rotation: 0, flipped: false, fv: 2 };
             } else {
                 const allPaths = [..._engDrawPaths];
                 if (_engCurrentPath.length > 1) allPaths.push([..._engCurrentPath]);
                 if (allPaths.length === 0) { showModal('何も描かれていません。'); return; }
                 const d = allPaths.map(path => 'M ' + path.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' L ')).join(' ');
                 const sizeMm = parseFloat(document.getElementById('draw-size').value) || 30;
-                const canvasW = 580, canvasH = 420;
+                const canvasW = 580;
                 const scale = sizeMm / canvasW;
-                newEng = { id: 'eng_' + Date.now(), type: 'draw', d, scale, x: (part.w - sizeMm) / 2, y: (part.h - sizeMm * canvasH / canvasW) / 2, rotation: 0, flipped: false };
+                newEng = { id: 'eng_' + Date.now(), type: 'draw', d, scale, x: 0, y: part.h, rotation: 0, flipped: false, fv: 2 };
             }
 
             pushState();
+            if (typeof part.flipped2D !== 'boolean') part.flipped2D = false;
 
-            // 通常板でまだ刻印が1つも無い場合のみ、カメラ向きから表面を判定してflipped2Dを設定
-            if ((part.engravings.length === 0) && (part.shapeType !== 'merged-part')) {
-                const mesh = scene.children.find(o => o.userData && o.userData.partId === part.id);
-                if (mesh && camera) {
-                    const worldNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-                    const toCamera = new THREE.Vector3().subVectors(camera.position, mesh.position).normalize();
-                    part.flipped2D = worldNormal.dot(toCamera) < 0;
-                } else if (typeof part.flipped2D !== 'boolean') {
-                    part.flipped2D = false;
-                }
-            } else if ((part.engravings.length === 0) && ((part.shapes || []).length === 0) && (part.shapeType === 'merged-part')) {
-                // 結合部材で図形・刻印が両方0個のときだけ、追加の瞬間にカメラ向きからmergedFlipXを確定保存
-                const mesh = scene ? scene.children.find(o => o.userData && o.userData.partId === part.id) : null;
-                if (mesh && camera) {
-                    const worldNormal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-                    const toCamera = new THREE.Vector3().subVectors(camera.position, mesh.position).normalize();
-                    part.mergedFlipX = worldNormal.dot(toCamera) < 0;
-                }
-            } else if (typeof part.flipped2D !== 'boolean') {
-                part.flipped2D = false;
-            }
-
-            {
-                const _flip3D_eng = part.shapeType === 'merged-part' ? !!part.mergedFlipX : !!part.flipped2D;
-                if (_flip3D_eng) {
-                    newEng.applyMirror = false;
-                } else if (part.mesh && camera) {
-                    part.mesh.updateMatrixWorld(true);
-                    const _planeX_eng = new THREE.Vector3(1, 0, 0).applyQuaternion(part.mesh.quaternion);
-                    const _camR_eng = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-                    newEng.applyMirror = _planeX_eng.dot(_camR_eng) < 0;
-                } else {
-                    newEng.applyMirror = false;
-                }
-            }
+            // 作業面（木取り図に出す面）を決める：刻印は今見ている面に入れる
+            const _faceRes = _prepareDecorationFace(part, 'engrave');
+            // 今の視点から見て文字がまっすぐ読める向きで、板の中央に置く（木取り図にもこの向きで出る）
+            newEng.rotation = _uprightRotationDeg(part);
+            _placeEngravingAt(newEng, part, part.w / 2, part.h / 2);
             part.engravings.push(newEng);
             if (_engMode === 'text') document.getElementById('eng-text').value = '';
 
             closeEngravingModal();
-            update3DEngravings(part); render2D(); updateEngList();
+            update3DShapes(part); update3DEngravings(part); render2D(); updateEngList();
+            if (_faceRes === 'other-face') _otherFaceNotice();
         }
 
         function initDrawCanvas() {
@@ -7764,7 +7937,9 @@ function confirmJoint() {
             const eng = (part?.engravings || []).find(e => e.id === engId);
             if (!eng) return;
             pushState();
+            const _c = _engCenterFace(eng, part); // 見た目の中心を保ったまま回す（手書きが板の外へ飛ばないように）
             eng.rotation = (((eng.rotation || 0) + delta) % 360 + 360) % 360;
+            _placeEngravingAt(eng, part, _c.x, _c.y);
             update3DEngravings(part); render2D(); updateEngList();
         }
 
@@ -7773,7 +7948,9 @@ function confirmJoint() {
             const eng = (part?.engravings || []).find(e => e.id === engId);
             if (!eng) return;
             pushState();
+            const _c = _engCenterFace(eng, part);
             eng.flipped = !eng.flipped;
+            _placeEngravingAt(eng, part, _c.x, _c.y);
             update3DEngravings(part); render2D(); updateEngList();
         }
 
@@ -7784,7 +7961,9 @@ function confirmJoint() {
             if (!eng || eng.type !== 'draw') return;
             pushState();
             const newMm = Math.max(5, Math.min(500, parseFloat(mm) || 30));
+            const _c = _engCenterFace(eng, part); // 中心を保ったまま拡大縮小
             eng.scale = newMm / 580;
+            _placeEngravingAt(eng, part, _c.x, _c.y);
             update3DEngravings(part);
             render2D();
             updateEngList();
@@ -7806,14 +7985,18 @@ function confirmJoint() {
             if (!part) return;
             const newEng = JSON.parse(JSON.stringify(_engClipboard));
             newEng.id = 'eng_' + Date.now();
-            newEng.x = part.w / 2;
-            newEng.y = part.h / 2;
+            delete newEng.applyMirror;
+            newEng.fv = 2;
             if (!part.engravings) part.engravings = [];
             pushState();
+            const _faceRes = _prepareDecorationFace(part, 'engrave');
+            _placeEngravingAt(newEng, part, part.w / 2, part.h / 2); // 板の中央に貼り付け
             part.engravings.push(newEng);
+            update3DShapes(part);
             update3DEngravings(part);
             render2D();
             updateEngList();
+            if (_faceRes === 'other-face') _otherFaceNotice();
         }
 
         function updateEngList() {
